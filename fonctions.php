@@ -40,12 +40,16 @@ function verifierCache($nom_produit, $caract) {
 }
 
  // Sauvegarde de la nouvelle recherche en BDD avec les nouveaux champs
-function sauvegarderRecherche($nom, $caract, $description, $resume, $fiabilite, $incertitude, $exec_time, $tokens, $mots, $tonalite) {
+function sauvegarderRecherche($nom, $caract, $description, $resume, $fiabilite, $incertitude, $exec_time, $tokens, $mots, $tonalite, $modele = null) {
     global $pdo;
 
+    if ($modele === null || trim((string)$modele) === '') {
+        $modele = defined('AI_MODEL') ? AI_MODEL : 'llama3.2:1b';
+    }
+
     $sql = "INSERT INTO recherches
-            (nom_produit, caract_cle, description_ia, resume, date_creation, archive, fiabilite, incertitude, execution_time, token_count, word_count, tonalite)
-            VALUES (?, ?, ?, ?, NOW(), 0, ?, ?, ?, ?, ?, ?)";  
+            (nom_produit, caract_cle, description_ia, resume, date_creation, archive, fiabilite, incertitude, execution_time, token_count, word_count, tonalite, modele)
+            VALUES (?, ?, ?, ?, NOW(), 0, ?, ?, ?, ?, ?, ?, ?)";  
 
     $stmt = $pdo->prepare($sql);
 
@@ -59,7 +63,8 @@ function sauvegarderRecherche($nom, $caract, $description, $resume, $fiabilite, 
         $exec_time,    
         $tokens,      
         $mots,
-        $tonalite  
+        $tonalite,
+        $modele
     ]);
 
     $recherche_id = $pdo->lastInsertId();
@@ -222,10 +227,124 @@ function ia_cache_dir() {
     return $d;
 }
 
-/** Clé de cache pour une requête identique (normalisée). */
-function ia_cache_key($nom, $caract) {
-    $norm = mb_strtolower(trim((string)$nom)) . "\x00" . mb_strtolower(trim((string)$caract));
+/** Clé de cache pour une requête identique (normalisée), modèle inclus. */
+function ia_cache_key($nom, $caract, $modele = '') {
+    $norm = mb_strtolower(trim((string)$nom)) . "\x00" . mb_strtolower(trim((string)$caract))
+        . "\x00" . mb_strtolower(trim((string)$modele));
     return md5($norm);
+}
+
+/* ============================================================
+ *  Routage explicite des modèles Ollama (léger / complexe)
+ * ============================================================ */
+
+/**
+ * Choisit le modèle Ollama adapté à la tâche.
+ *
+ * - Choix manuel explicite toujours prioritaire (options['modele'], options['model']
+ *   ou $choixManuel).
+ * - Retourne le modèle léger (llama3.2:1b) pour les demandes courtes/factuelles.
+ * - Retourne le modèle complexe (qwen2.5:7b) pour les synthèses longues,
+ *   extractions lourdes ou tâches de code.
+ *
+ * @param string      $prompt      Prompt envoyé au modèle.
+ * @param array       $options     Options (modele/model, tache/task, num_predict, num_ctx...).
+ * @param string|null $choixManuel Choix explicite éventuel.
+ * @return array{modele:string,tache:string,raison:string}
+ */
+function ia_router_modele($prompt, array $options = [], $choixManuel = null) {
+    $leger = defined('AI_MODEL_LEGER') ? AI_MODEL_LEGER : (defined('AI_MODEL') ? AI_MODEL : 'llama3.2:1b');
+    $complexe = defined('AI_MODEL_COMPLEXE') ? AI_MODEL_COMPLEXE : 'qwen2.5:7b';
+
+    // 1. Choix manuel explicite : jamais écrasé par la détection automatique.
+    $manuel = $choixManuel ?? ($options['modele'] ?? $options['model'] ?? null);
+    if (is_string($manuel)) {
+        $manuel = trim($manuel);
+        if ($manuel !== '' && preg_match('/^[a-zA-Z0-9._:\/-]{1,100}$/', $manuel)) {
+            return ['modele' => $manuel, 'tache' => 'manuel', 'raison' => 'Choix manuel explicite'];
+        }
+    }
+
+    $prompt = trim((string)$prompt);
+    $low = mb_strtolower($prompt);
+    $longueur = mb_strlen($prompt);
+
+    // 2. Indices explicites fournis dans les options.
+    $tacheOpt = mb_strtolower(trim((string)($options['tache'] ?? $options['task'] ?? $options['type_tache'] ?? $options['complexite'] ?? '')));
+    if ($tacheOpt !== '') {
+        if (preg_match('/\b(code|codage|extraction|extraire|synthese|synth[eè]se|long|longue|complexe|complex|rapport|audit|comparaison|analyse)\b/u', $tacheOpt)) {
+            return ['modele' => $complexe, 'tache' => 'complexe', 'raison' => 'Type de tâche explicite dans les options'];
+        }
+        if (preg_match('/\b(court|courte|simple|factuel|factuelle|actuel|actuelle|rapide|bref)\b/u', $tacheOpt)) {
+            return ['modele' => $leger, 'tache' => 'simple', 'raison' => 'Type de tâche explicite dans les options'];
+        }
+    }
+
+    $numPredict = (int)($options['num_predict'] ?? 0);
+    $numCtx = (int)($options['num_ctx'] ?? 0);
+    if ($numPredict >= 700 || $numCtx >= 4096) {
+        return ['modele' => $complexe, 'tache' => 'complexe', 'raison' => 'Budget de génération/contexte élevé'];
+    }
+
+    // 3. Détection à partir du prompt.
+    $scoreComplexe = 0;
+
+    if ($longueur > 1200) {
+        $scoreComplexe += 3;
+    } elseif ($longueur > 600) {
+        $scoreComplexe += 2;
+    } elseif ($longueur > 320) {
+        $scoreComplexe += 1;
+    }
+
+    $indicesComplexes = [
+        'synth[eè]se', 'extraction', 'extraire', 'comparaison', 'comparer',
+        'analyse approfondie', 'rapport', 'audit', 'code', 'coder', 'programme',
+        'script', 'fonction', 'html', 'css', 'javascript', 'php', 'python', 'sql',
+        'json', 'tableau', 'refactor', 'corrige', 'd[ée]bogue', 'algorithme',
+        'impl[ée]mente', 'documentation', 'm[ée]moire', 'th[èe]se', 'article',
+        'plan d[ée]taill[ée]', 'longue synth[eè]se', 'r[ée]dige.{0,20}(long|complet)',
+        'approfondi'
+    ];
+    $motifsComplexes = 0;
+    $motifFort = false;
+    $motifsForts = [
+        'synth[eè]se', 'extraction', 'extraire', 'comparaison', 'comparer', 'audit',
+        'code', 'coder', 'programme', 'script', 'fonction', 'html', 'css', 'javascript',
+        'php', 'python', 'sql', 'json', 'refactor', 'd[ée]bogue', 'algorithme',
+        'impl[ée]mente', 'approfondi'
+    ];
+    foreach ($indicesComplexes as $motif) {
+        if (preg_match('/(?<![\p{L}])' . $motif . '(?![\p{L}])/iu', $low)) {
+            $motifsComplexes++;
+            foreach ($motifsForts as $fort) {
+                if (preg_match('/(?<![\p{L}])' . $fort . '(?![\p{L}])/iu', $low)) {
+                    $motifFort = true;
+                }
+            }
+        }
+    }
+    if ($motifFort) {
+        $scoreComplexe += 2;
+    } elseif ($motifsComplexes >= 2) {
+        $scoreComplexe += 2;
+    } elseif ($motifsComplexes === 1) {
+        $scoreComplexe += 1;
+    }
+
+    // Requête courte et factuelle/actuelle : orientation modèle léger.
+    $indicesLegers = '/\b(actuel|actuelle|aujourd\'hui|derni[eè]re|derni[eè]res|r[ée]cent|r[ée]cente|news|actualit[ée]|prix|m[ée]t[ée]o|date|combien|qui est|quand|o[uù])\b/iu';
+    if ($longueur <= 320 && preg_match($indicesLegers, $low)) {
+        $scoreComplexe -= 2;
+    }
+    if ($longueur <= 220 && $motifsComplexes === 0) {
+        $scoreComplexe -= 1;
+    }
+
+    if ($scoreComplexe >= 2) {
+        return ['modele' => $complexe, 'tache' => 'complexe', 'raison' => 'Synthèse longue / extraction / code détecté'];
+    }
+    return ['modele' => $leger, 'tache' => 'simple', 'raison' => 'Requête courte ou factuelle'];
 }
 
 /** Lecture cache (TTL secondes). Renvoie null si absent/expiré/corrompu. */

@@ -327,7 +327,14 @@ code.hljs { padding: 0; }
 #section-apercu.row { row-gap: 1rem; }
 .result-card {
     transition: transform 0.18s ease, border-color 0.18s ease, box-shadow 0.18s ease;
-    display: flex; flex-direction: column;
+    display: flex; flex-direction: column; height: 100%;
+}
+.result-card-content { flex: 1 1 auto; margin-bottom: 1rem; }
+.result-card-actions {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem;
+    margin-top: auto;
+    padding-top: 0.75rem;
+    border-top: 1px solid rgba(255, 255, 255, 0.12);
 }
 .preview-item.result-card { background: var(--surface) !important; }
 .result-card:hover { transform: translateY(-3px); border-color: var(--border-strong) !important; box-shadow: 0 14px 40px rgba(0, 0, 0, 0.45); }

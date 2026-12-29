@@ -30,17 +30,21 @@ if ($_SERVER["REQUEST_METHOD"] === "POST" && isset($_POST['id'], $_POST['questio
         // 2. Préparer le prompt RAG pour Ollama
         $prompt = "Contexte : $contexte\n\nQuestion de l'utilisateur : $question\n\nInstructions : Réponds à la question en te basant UNIQUEMENT sur le contexte fourni. Si la réponse n'est pas dans le texte, dis-le clairement.";
 
-        // (3) Optimisation Ollama
+        // (3) Optimisation Ollama + routage explicite
+        $optionsIA = [
+            "num_predict" => 350,
+            "temperature" => 0.2,
+            "num_ctx" => 2048
+        ];
+        $choixManuel = $_POST['modele'] ?? $_POST['model'] ?? null;
+        $routage = ia_router_modele($prompt, $optionsIA, is_string($choixManuel) ? $choixManuel : null);
+        $modele = $routage['modele'];
         $data = [
-            "model" => defined('AI_MODEL') ? AI_MODEL : 'llama3.2:1b', 
+            "model" => $modele, 
             "prompt" => $prompt, 
             "stream" => false,
             "keep_alive" => "15m",
-            "options" => [
-                "num_predict" => 350,
-                "temperature" => 0.2,
-                "num_ctx" => 2048
-            ]
+            "options" => $optionsIA
         ];
         
         // 3. Appel cURL à l'API Ollama
@@ -67,7 +71,8 @@ if ($_SERVER["REQUEST_METHOD"] === "POST" && isset($_POST['id'], $_POST['questio
         if (!empty($reponseTexte)) {
             echo json_encode([
                 'status' => 'success', 
-                'reponse' => $reponseTexte
+                'reponse' => $reponseTexte,
+                'modele' => $modele
             ]);
         } else {
             echo json_encode(['status' => 'error', 'message' => 'L\'IA n\'a rien renvoyé.']);

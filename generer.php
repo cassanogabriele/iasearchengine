@@ -30,30 +30,44 @@ if ($_SERVER["REQUEST_METHOD"] === "POST" && !empty($_POST['produit'])) {
     $nom = ia_truncate($nom, IA_MAX_NOM);
     $caract = ia_truncate($caract, IA_MAX_CARACT);
 
-    // (4) Cache rapide : requête identique déjà vue il y a < TTL ?
-    $cacheKey = ia_cache_key($nom, $caract);
+    // Un prompt textuel simple et direct
+    $prompt = "Fais une description détaillée, complète et professionnelle sur : $nom. $caract";
+
+    // Options de génération (surchargeables via le formulaire pour guider le routage)
+    $optionsIA = [
+        "num_predict" => (int)($_POST['num_predict'] ?? IA_NUM_PREDICT),
+        "temperature" => IA_TEMPERATURE,
+        "num_ctx" => (int)($_POST['num_ctx'] ?? IA_NUM_CTX),
+    ];
+    if (!empty($_POST['tache'])) {
+        $optionsIA['tache'] = (string)$_POST['tache'];
+    }
+
+    // Routage explicite : choix manuel prioritaire, sinon détection prompt/options
+    $choixManuel = $_POST['modele'] ?? $_POST['model'] ?? null;
+    $routage = ia_router_modele($prompt, $optionsIA, is_string($choixManuel) ? $choixManuel : null);
+    $modele = $routage['modele'];
+
+    // (4) Cache rapide : requête identique (même modèle) déjà vue il y a < TTL ?
+    $cacheKey = ia_cache_key($nom, $caract, $modele);
     $cached = ia_cache_get($cacheKey, IA_CACHE_TTL);
     if ($cached !== null) {
         // Réponse immédiate, sans appel Ollama ni re-sauvegarde
+        if (empty($cached['modele'])) {
+            $cached['modele'] = $modele;
+        }
         $cached['cached'] = true;
         echo json_encode($cached);
         exit();
     }
 
-    // Un prompt textuel simple et direct
-    $prompt = "Fais une description détaillée, complète et professionnelle sur : $nom. $caract";
-
     // (3) Optimisation Ollama
     $data = [
-        "model" => AI_MODEL,
+        "model" => $modele,
         "prompt" => $prompt,
         "stream" => false,
         "keep_alive" => IA_KEEP_ALIVE,
-        "options" => [
-            "num_predict" => IA_NUM_PREDICT,
-            "temperature" => IA_TEMPERATURE,
-            "num_ctx" => IA_NUM_CTX,
-        ],
+        "options" => $optionsIA,
     ];
     
     $ch = curl_init(API_URL);
@@ -63,7 +77,7 @@ if ($_SERVER["REQUEST_METHOD"] === "POST" && !empty($_POST['produit'])) {
     curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
     // (1) Timeouts courts : pas de blocage long ; connexion 4-6 s max
     curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 5);
-    curl_setopt($ch, CURLOPT_TIMEOUT, 120);
+    curl_setopt($ch, CURLOPT_TIMEOUT, ($modele === (defined('AI_MODEL_COMPLEXE') ? AI_MODEL_COMPLEXE : 'qwen2.5:7b')) ? 180 : 120);
     $response = curl_exec($ch);
     $curl_error = curl_error($ch);
     curl_close($ch);
@@ -118,7 +132,8 @@ if ($_SERVER["REQUEST_METHOD"] === "POST" && !empty($_POST['produit'])) {
             $execution_time, 
             $token_count, 
             $word_count,
-            $tonalite
+            $tonalite,
+            $modele
         );
 
         $payload = [
@@ -131,7 +146,10 @@ if ($_SERVER["REQUEST_METHOD"] === "POST" && !empty($_POST['produit'])) {
             'token_count' => $token_count,
             'word_count' => $word_count,
             'complexite' => $complexite,
-            'tonalite' => $tonalite
+            'tonalite' => $tonalite,
+            'modele' => $modele,
+            'tache' => $routage['tache'],
+            'routage_raison' => $routage['raison']
         ];
 
         // (4) Stocke en cache 15-30 min pour les requêtes identiques

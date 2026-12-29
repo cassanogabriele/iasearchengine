@@ -25,6 +25,57 @@ $recherchesPaginees = array_slice($recherches, $offset, $parPage);
 // Noms uniques d'historique (autocomplétion + suggestions rapides + filtres)
 $nomsUniques = array_values(array_unique(array_column($recherches, 'nom_produit')));
 
+/**
+ * Normalise les sources d'une fiche pour l'affichage et les exports.
+ * Compatible avec un champ `sources_json` / `sources` (JSON ou tableau) ou
+ * des champs plats `source_url`, `source_titre`, `source_extrait`.
+ * Les anciennes entrées sans sources renvoient un tableau vide (fallback export).
+ */
+function normaliserSourcesFiche(array $fiche): array {
+    $brut = $fiche['sources_json'] ?? $fiche['sources'] ?? null;
+    $liste = [];
+    if (is_array($brut)) {
+        $liste = $brut;
+    } elseif (is_string($brut) && trim($brut) !== '') {
+        $decode = json_decode($brut, true);
+        if (is_array($decode)) {
+            $liste = $decode;
+        }
+    }
+    if (empty($liste) && !empty($fiche['source_url'])) {
+        $liste[] = [
+            'url' => $fiche['source_url'],
+            'titre' => $fiche['source_titre'] ?? '',
+            'extrait' => $fiche['source_extrait'] ?? '',
+        ];
+    }
+    $sources = [];
+    foreach ($liste as $item) {
+        if (!is_array($item)) {
+            if (is_string($item) && trim($item) !== '') {
+                $sources[] = ['url' => trim($item), 'titre' => '', 'extrait' => ''];
+            }
+            continue;
+        }
+        $url = trim((string)($item['url'] ?? $item['source_url'] ?? $item['lien'] ?? ''));
+        $titre = trim((string)($item['titre'] ?? $item['title'] ?? $item['nom'] ?? ''));
+        $extrait = trim((string)($item['extrait'] ?? $item['snippet'] ?? $item['excerpt'] ?? $item['content'] ?? ''));
+        $date = trim((string)($item['date'] ?? $item['date_acces'] ?? $item['date_creation'] ?? ($fiche['date_creation'] ?? '')));
+        $modele = trim((string)($item['modele'] ?? $item['model'] ?? (!empty($fiche['modele']) ? $fiche['modele'] : (defined('AI_MODEL') ? AI_MODEL : 'llama3.2:1b'))));
+        if ($url === '' && $titre === '' && $extrait === '') {
+            continue;
+        }
+        $sources[] = [
+            'url' => $url,
+            'titre' => $titre,
+            'extrait' => $extrait,
+            'date' => $date,
+            'modele' => $modele,
+        ];
+    }
+    return $sources;
+}
+
 if (isset($_GET['token'])) {
     $stmt = $pdo->prepare("SELECT contenu_html FROM analyses_partagees WHERE token = ?");
     $stmt->execute([$_GET['token']]);
@@ -107,9 +158,18 @@ if (isset($_GET['token'])) {
                             </div>
                         </div>
 
-                        <div class="col-12 col-lg-9">
+                        <div class="col-12 col-lg-6">
                             <label for="caractInput" class="form-label visually-hidden">Caractéristiques de recherche</label>
                             <input type="text" name="caract" id="caractInput" class="form-control" placeholder="Caractéristiques de recherche (optionnel)">
+                        </div>
+
+                        <div class="col-12 col-lg-3">
+                            <label for="modeleSelect" class="form-label visually-hidden">Modèle Ollama</label>
+                            <select name="modele" id="modeleSelect" class="form-select" title="Modèle Ollama (Auto = routage léger/complexe)">
+                                <option value="">Auto (llama3.2:1b / qwen2.5:7b)</option>
+                                <option value="<?php echo htmlspecialchars(defined('AI_MODEL_LEGER') ? AI_MODEL_LEGER : 'llama3.2:1b', ENT_QUOTES, 'UTF-8'); ?>">Léger : <?php echo htmlspecialchars(defined('AI_MODEL_LEGER') ? AI_MODEL_LEGER : 'llama3.2:1b', ENT_QUOTES, 'UTF-8'); ?></option>
+                                <option value="<?php echo htmlspecialchars(defined('AI_MODEL_COMPLEXE') ? AI_MODEL_COMPLEXE : 'qwen2.5:7b', ENT_QUOTES, 'UTF-8'); ?>">Complexe : <?php echo htmlspecialchars(defined('AI_MODEL_COMPLEXE') ? AI_MODEL_COMPLEXE : 'qwen2.5:7b', ENT_QUOTES, 'UTF-8'); ?></option>
+                            </select>
                         </div>
 
                         <div class="col-12 col-lg-3 d-flex gap-2">
@@ -161,6 +221,7 @@ if (isset($_GET['token'])) {
                             <span class="answer-chip" id="answerTokensChip"><i class="fa-solid fa-font" aria-hidden="true"></i> <span id="answerTokens">0</span> tokens</span>
                             <span class="answer-chip" id="answerWordsChip"><i class="fa-solid fa-pen-nib" aria-hidden="true"></i> <span id="answerWords">0</span> mots</span>
                             <span class="answer-chip" id="answerReliabilityChip" title="Fiabilité"><i class="fa-solid fa-gauge-high" aria-hidden="true"></i> <span id="answerReliability">—</span></span>
+                            <span class="answer-chip" id="answerModeleChip" title="Modèle utilisé"><i class="fa-solid fa-microchip" aria-hidden="true"></i> <span id="answerModele">—</span></span>
                         </div>
                         <div class="answer-actions">
                             <button type="button" class="btn btn-sm btn-outline-light" id="answerCopyBtn"><i class="fa-solid fa-copy me-1" aria-hidden="true"></i> Copier</button>
@@ -191,6 +252,10 @@ if (isset($_GET['token'])) {
 
                         <button type="button" class="btn btn-danger rounded-pill px-3 shadow-sm text-white text-nowrap" onclick="exporterHistoriquePDF()">
                             <i class="fa-solid fa-file-pdf me-1"></i> Exporter PDF
+                        </button>
+
+                        <button type="button" class="btn btn-outline-light rounded-pill px-3 shadow-sm text-white text-nowrap" onclick="exporterHistoriqueMarkdown()">
+                            <i class="fa-solid fa-file-code me-1"></i> Exporter Markdown
                         </button>
 
                         <button class="btn btn-secondary rounded-pill px-3 shadow-sm text-white text-nowrap" onclick="lancerBriefingIA()">
@@ -234,11 +299,14 @@ if (isset($_GET['token'])) {
 
                         $isFavori = (isset($fiche['favoris']) && (int)$fiche['favoris'] === 1);
                         $classeEtoile = $isFavori ? 'fa-solid text-warning' : 'fa-regular text-muted';
+                        $sourcesFiche = normaliserSourcesFiche($fiche);
+                        $sourcesJson = htmlspecialchars(json_encode($sourcesFiche, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP), ENT_QUOTES, 'UTF-8');
+                        $modeleFiche = !empty($fiche['modele']) ? $fiche['modele'] : (defined('AI_MODEL') ? AI_MODEL : 'llama3.2:1b');
                     ?>
 
                        <div class="col-12 col-md-6 col-xl-4 result-col">
                             <div class="preview-item result-card p-3 rounded-3">
-                                <div>                                
+                                <div class="result-card-content">                                
                                     <input type="checkbox" 
                                         class="select-fiche" 
                                         value="<?php echo htmlspecialchars($fiche['id'], ENT_QUOTES, 'UTF-8'); ?>" 
@@ -250,6 +318,7 @@ if (isset($_GET['token'])) {
                                     
                                     <div class="mt-2 d-flex flex-wrap gap-2 align-items-center">
                                         <span class="badge bg-info text-light shadow-sm" style="font-size: 0.65rem; letter-spacing: 1px;">IA ENGINE</span>
+                                        <span class="badge bg-dark border border-info text-info shadow-sm" title="Modèle utilisé"><i class="fa-solid fa-microchip me-1"></i><?php echo htmlspecialchars($modeleFiche, ENT_QUOTES, 'UTF-8'); ?></span>
                                         
                                         <span class="badge text-bg-success"><i class="fa-regular fa-clock me-1"></i> <?php echo $dateFr; ?></span>
 
@@ -293,7 +362,7 @@ if (isset($_GET['token'])) {
                                     </div>
                                 </div>
 
-                                <div class="d-flex gap-2 align-items-center">
+                                <div class="result-card-actions d-flex flex-wrap align-items-center gap-2">
                                     <button class="btn btn-outline-danger" onclick="confirmSuppr('supprimer.php?id=<?php echo $fiche['id']; ?>')">
                                         <i class="fa-solid fa-trash"></i>
                                     </button>
@@ -310,7 +379,10 @@ if (isset($_GET['token'])) {
                                             data-time="<?php echo htmlspecialchars($fiche['execution_time'] ?? '0', ENT_QUOTES, 'UTF-8'); ?>"
                                             data-tokens="<?php echo htmlspecialchars($fiche['token_count'] ?? '0', ENT_QUOTES, 'UTF-8'); ?>"
                                             data-words="<?php echo htmlspecialchars($fiche['word_count'] ?? '0', ENT_QUOTES, 'UTF-8'); ?>"
-                                            data-tonalite="<?php echo htmlspecialchars(!empty($fiche['tonalite']) ? $fiche['tonalite'] : 'Non définie', ENT_QUOTES, 'UTF-8'); ?>">
+                                            data-tonalite="<?php echo htmlspecialchars(!empty($fiche['tonalite']) ? $fiche['tonalite'] : 'Non définie', ENT_QUOTES, 'UTF-8'); ?>"
+                                            data-sources="<?php echo $sourcesJson; ?>"
+                                            data-date="<?php echo htmlspecialchars($fiche['date_creation'] ?? '', ENT_QUOTES, 'UTF-8'); ?>"
+                                            data-modele="<?php echo htmlspecialchars($modeleFiche, ENT_QUOTES, 'UTF-8'); ?>">
                                         <i class="fa-solid fa-eye me-1"></i> Voir le résultat
                                     </button>
 
@@ -369,7 +441,9 @@ if (isset($_GET['token'])) {
                                             <div class="d-flex justify-content-end">
                                                 <button class="btn btn-outline-primary btn-voir-resultat" 
                                                         data-nom="<?php echo htmlspecialchars($donnees['nom_produit'], ENT_QUOTES, 'UTF-8'); ?>"
-                                                        data-description="<?php echo htmlspecialchars($donnees['description_ia'], ENT_QUOTES, 'UTF-8'); ?>">
+                                                        data-description="<?php echo htmlspecialchars($donnees['description_ia'], ENT_QUOTES, 'UTF-8'); ?>"
+                                                        data-date="<?php echo htmlspecialchars($donnees['date_creation'] ?? '', ENT_QUOTES, 'UTF-8'); ?>"
+                                                        data-modele="<?php echo htmlspecialchars(!empty($donnees['modele']) ? $donnees['modele'] : (defined('AI_MODEL') ? AI_MODEL : 'llama3.2:1b'), ENT_QUOTES, 'UTF-8'); ?>">
                                                     <i class="fa-solid fa-eye me-1"></i> Voir plus
                                                 </button>
                                             </div>
@@ -440,7 +514,7 @@ if (isset($_GET['token'])) {
                                     <span class="text-muted small me-2 text-uppercase fw-bold" style="font-size: 0.7rem;">Model</span>
                                     <span class="badge bg-dark">
                                         <i class="fa-solid fa-microchip me-1 text-info"></i> 
-                                        <?php echo defined('AI_MODEL') ? AI_MODEL : 'llama3.2:1b'; ?>
+                                        Auto : <?php echo htmlspecialchars(defined('AI_MODEL_LEGER') ? AI_MODEL_LEGER : 'llama3.2:1b', ENT_QUOTES, 'UTF-8'); ?> / <?php echo htmlspecialchars(defined('AI_MODEL_COMPLEXE') ? AI_MODEL_COMPLEXE : 'qwen2.5:7b', ENT_QUOTES, 'UTF-8'); ?>
                                     </span>
                                 </div>
                             </div>
@@ -516,6 +590,7 @@ if (isset($_GET['token'])) {
                                 <span><i class="fa-solid fa-font me-1"></i>Tokens: <span id="token-count">0</span></span>
                                 <span class="ms-3"><i class="fa-solid fa-pen-nib me-1"></i>Mots: <span id="word-count">0</span></span>
                                 <span class="ms-3"><i class="fa-solid fa-quote-left me-1"></i>Tonalité: <span id="tonalite-info">Aucune</span></span>
+                                <span class="ms-3"><i class="fa-solid fa-microchip me-1"></i>Modèle: <span id="modele-info">—</span></span>
                             </div>
                         </div>
                     </div>
@@ -912,6 +987,7 @@ if (isset($_GET['token'])) {
         setText('answerTokens', String(data.token_count != null ? data.token_count : 0));
         setText('answerWords', String(data.word_count != null ? data.word_count : 0));
         setText('answerReliability', (data.fiabilite != null ? data.fiabilite + '%' : '—'));
+        setText('answerModele', data.modele || '—');
         setText('answerTitle', nom);
 
         const content = $('answerContent');
@@ -963,12 +1039,14 @@ if (isset($_GET['token'])) {
         const tokens = btn.getAttribute('data-tokens') || '0';
         const words = btn.getAttribute('data-words') || '0';
         const tonalite = btn.getAttribute('data-tonalite') || 'Aucune';
+        const modele = btn.getAttribute('data-modele') || '—';
 
         const setText = (id2, v) => { const el = $(id2); if (el) el.textContent = v; };
         setText('gen-time', time);
         setText('token-count', tokens);
         setText('word-count', words);
         setText('tonalite-info', tonalite);
+        setText('modele-info', modele);
         setText('api-status', 'OK');
 
         window.currentId = id;
@@ -1496,6 +1574,120 @@ if (isset($_GET['token'])) {
         }
     }
 
+    /* ===================== SOURCES & EXPORTS ===================== */
+    function parseCardSources(btn) {
+        if (!btn) return [];
+        try {
+            const raw = btn.getAttribute('data-sources') || '[]';
+            const parsed = JSON.parse(raw);
+            return Array.isArray(parsed) ? parsed : [];
+        } catch (e) { return []; }
+    }
+
+    function normaliserSourceExport(src) {
+        if (!src || typeof src !== 'object') return null;
+        const source = {
+            titre: String(src.titre ?? src.title ?? src.nom ?? '').trim(),
+            url: String(src.url ?? src.source_url ?? src.lien ?? '').trim(),
+            extrait: String(src.extrait ?? src.snippet ?? src.excerpt ?? src.content ?? '').trim(),
+            date: String(src.date ?? src.date_acces ?? src.date_creation ?? '').trim(),
+            modele: String(src.modele ?? src.model ?? '').trim()
+        };
+        if (!source.titre && !source.url && !source.extrait) return null;
+        return source;
+    }
+
+    function formatDateExport(raw) {
+        if (!raw) return '';
+        const date = new Date(String(raw).replace(' ', 'T'));
+        if (isNaN(date.getTime())) return String(raw);
+        return `${date.toLocaleDateString('fr-FR')} ${date.toLocaleTimeString('fr-FR')}`;
+    }
+
+    function construireLignesSources(btn) {
+        const sources = parseCardSources(btn).map(normaliserSourceExport).filter(Boolean);
+        const dateFallback = formatDateExport(btn ? btn.getAttribute('data-date') : '');
+        const modeleFallback = btn ? (btn.getAttribute('data-modele') || '') : '';
+        const lignes = [];
+        if (sources.length === 0) {
+            lignes.push("Aucune source enregistrée pour cette entrée.");
+            if (dateFallback || modeleFallback) {
+                lignes.push(`Entrée du ${dateFallback || 'date inconnue'}${modeleFallback ? ` · Modèle : ${modeleFallback}` : ''}`);
+            }
+            return lignes;
+        }
+        sources.forEach((s, i) => {
+            const meta = [s.date, s.modele].filter(Boolean).join(' · ');
+            lignes.push(`[${i + 1}] ${s.titre || 'Source sans titre'}${s.url ? ` — ${s.url}` : ''}${meta ? ` (${meta})` : ''}`);
+            if (s.extrait) lignes.push(`    Extrait : ${s.extrait}`);
+        });
+        if (!sources.some(s => s.date) && dateFallback) {
+            lignes.push(`Entrée du ${dateFallback}${modeleFallback ? ` · Modèle : ${modeleFallback}` : ''}`);
+        }
+        return lignes;
+    }
+
+    function buildSourcesMarkdown(btn) {
+        const lignes = construireLignesSources(btn);
+        return ["## Sources & traçabilité", "", ...lignes].join("\n");
+    }
+
+    /* ===================== EXPORT MARKDOWN HISTORIQUE ===================== */
+    function exporterHistoriqueMarkdown() {
+        const cartes = Array.from(document.querySelectorAll('#section-apercu .col-12, #section-apercu .card'))
+            .filter(item => window.getComputedStyle(item).display !== 'none' && !item.classList.contains('d-none'));
+        const blocs = [];
+        let count = 0;
+        cartes.forEach(item => {
+            const btnVoir = item.querySelector('.btn-voir-resultat');
+            if (!btnVoir) return;
+            count++;
+            const nom = btnVoir.getAttribute('data-nom') || 'Sans titre';
+            const description = btnVoir.getAttribute('data-description') || 'Aucune description';
+            const resume = btnVoir.getAttribute('data-resume') || 'Aucun résumé';
+            const tonalite = btnVoir.getAttribute('data-tonalite') || 'Non définie';
+            const time = btnVoir.getAttribute('data-time') || '0';
+            const tokens = btnVoir.getAttribute('data-tokens') || '0';
+            const words = btnVoir.getAttribute('data-words') || '0';
+            const modele = btnVoir.getAttribute('data-modele') || 'Non renseigné';
+            blocs.push([
+                `## ${count}. ${nom}`,
+                "",
+                `- Modèle : ${modele}`,
+                `- Tonalité : ${tonalite}`,
+                `- Latence : ${time} ms · Tokens : ${tokens} · Mots : ${words}`,
+                "",
+                "### Résumé",
+                "",
+                resume,
+                "",
+                "### Description / résultat complet",
+                "",
+                description,
+                "",
+                buildSourcesMarkdown(btnVoir)
+            ].join("\n"));
+        });
+        if (count === 0) { alert("Aucune donnée à exporter."); return; }
+        const now = new Date();
+        const entete = [
+            "# Rapport de recherche",
+            "",
+            `Export consolidé des analyses et des résultats système — ${now.toLocaleDateString('fr-FR')} à ${now.toLocaleTimeString('fr-FR')}`,
+            ""
+        ].join("\n");
+        const markdown = `${entete}\n${blocs.join("\n\n---\n\n")}\n`;
+        const blob = new Blob([markdown], { type: 'text/markdown;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `rapport-recherche-${now.toISOString().slice(0, 10)}.md`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+
     /* ===================== EXPORT PDF HISTORIQUE ===================== */
     function exporterHistoriquePDF() {
         if (!window.jspdf) { alert("La librairie jsPDF n'est pas chargée."); return; }
@@ -1531,12 +1723,17 @@ if (isset($_GET['token'])) {
             const tokens = btnVoir.getAttribute('data-tokens') || '0';
             const words = btnVoir.getAttribute('data-words') || '0';
             const tonalite = btnVoir.getAttribute('data-tonalite') || 'Non définie';
+            const modele = btnVoir.getAttribute('data-modele') || 'Non renseigné';
 
             doc.setFont("helvetica", "normal"); doc.setFontSize(8.5);
             const splitResume = doc.splitTextToSize(resume, contentWidth - 12);
             const splitDesc = doc.splitTextToSize(description, contentWidth - 12);
-            const headerHeight = 32; const resumeBlockHeight = 5 + (splitResume.length * 4); const descTitleHeight = 9;
-            const totalCardHeight = headerHeight + resumeBlockHeight + descTitleHeight + (splitDesc.length * 4) + 6;
+            doc.setFontSize(7.5);
+            const sourcesLignes = construireLignesSources(btnVoir);
+            const splitSources = sourcesLignes.flatMap(ligne => doc.splitTextToSize(ligne, contentWidth - 12));
+            const headerHeight = 38; const resumeBlockHeight = 5 + (splitResume.length * 4); const descTitleHeight = 9;
+            const sourcesBlockHeight = 9 + (splitSources.length * 3.8);
+            const totalCardHeight = headerHeight + resumeBlockHeight + descTitleHeight + (splitDesc.length * 4) + sourcesBlockHeight + 8;
             if (y + totalCardHeight > pageHeight - 15) { doc.addPage(); y = 15; }
 
             let currentY = y + 7;
@@ -1549,6 +1746,8 @@ if (isset($_GET['token'])) {
             currentY += 10;
             doc.setFont("helvetica", "normal"); doc.setFontSize(7.5); doc.setTextColor(71, 85, 105);
             doc.text(`Latence : ${time} ms   •   Tokens : ${tokens}   •   Mots : ${words}`, margin + 4, currentY);
+            currentY += 4;
+            doc.text(`Modèle : ${modele}`, margin + 4, currentY);
             currentY += 6;
             doc.setFont("helvetica", "bold"); doc.setFontSize(7.5); doc.setTextColor(100, 116, 139);
             doc.text("RÉSUMÉ", margin + 4, currentY); currentY += 4;
@@ -1559,6 +1758,16 @@ if (isset($_GET['token'])) {
             doc.text("DESCRIPTION / RÉSULTAT COMPLET", margin + 4, currentY + 4); currentY += 8;
             doc.setFont("helvetica", "normal"); doc.setFontSize(8.5); doc.setTextColor(51, 65, 85);
             for (let i = 0; i < splitDesc.length; i++) { if (currentY > pageHeight - 15) { doc.addPage(); currentY = 15; } doc.text(splitDesc[i], margin + 4, currentY); currentY += 4; }
+            currentY += 4;
+            if (currentY + 12 > pageHeight - 15) { doc.addPage(); currentY = 15; }
+            doc.setFont("helvetica", "bold"); doc.setFontSize(7.5); doc.setTextColor(100, 116, 139);
+            doc.text("SOURCES & TRAÇABILITÉ", margin + 4, currentY); currentY += 5;
+            doc.setFont("helvetica", "normal"); doc.setFontSize(7.5); doc.setTextColor(51, 65, 85);
+            for (let i = 0; i < splitSources.length; i++) {
+                if (currentY > pageHeight - 15) { doc.addPage(); currentY = 15; }
+                doc.text(splitSources[i], margin + 4, currentY);
+                currentY += 3.8;
+            }
             y = currentY + 10;
         });
 
@@ -1668,7 +1877,7 @@ if (isset($_GET['token'])) {
         desarchiver, clicFavori, copierTexte, updateMetrics, lancerComparaisonIA, copierAnalyse,
         submitPdfForm, partagerAnalyse, lancerBriefingIA, ouvrirModaleBriefing, copierBriefing,
         poserQuestion, auditerFicheActive, lireTexteIA, declencherModeZen, optimiserFicheActive,
-        exporterHistoriquePDF, checkOllamaStatus, filtrerTableau, filtrerHistoriqueDirect,
+        exporterHistoriquePDF, exporterHistoriqueMarkdown, checkOllamaStatus, filtrerTableau, filtrerHistoriqueDirect,
         confirmerArchivage, renderAnswer, enhanceCodeBlocks, debounce, escapeHtml
     });
 

@@ -33,10 +33,14 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
       <tr><td>Genre</td><td>Info</td><td>Info</td></tr>
     </table>";
 
-    // (3) Optimisation Ollama
-    $data = ["model" => AI_MODEL, "prompt" => $prompt, "stream" => false,
+    // (3) Optimisation Ollama + routage explicite
+    $optionsIA = ["num_predict" => 350, "temperature" => 0.2, "num_ctx" => 2048];
+    $choixManuel = is_array($input) ? ($input['modele'] ?? $input['model'] ?? null) : null;
+    $routage = ia_router_modele($prompt, $optionsIA, is_string($choixManuel) ? $choixManuel : null);
+    $modele = $routage['modele'];
+    $data = ["model" => $modele, "prompt" => $prompt, "stream" => false,
              "keep_alive" => "15m",
-             "options" => ["num_predict" => 350, "temperature" => 0.2, "num_ctx" => 2048]];
+             "options" => $optionsIA];
     
     $ch = curl_init(API_URL);
     curl_setopt($ch, CURLOPT_HTTPHEADER, ['Content-Type: application/json']);
@@ -54,7 +58,7 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
         $result = json_decode($response, true);
         // On vérifie si 'response' existe avant d'envoyer
         $analyse = $result['response'] ?? 'Erreur : Aucune réponse reçue de l\'IA.';
-        echo json_encode(['status' => 'success', 'analyse' => $analyse]);
+        echo json_encode(['status' => 'success', 'analyse' => $analyse, 'modele' => $modele]);
     }
     curl_close($ch);
 }

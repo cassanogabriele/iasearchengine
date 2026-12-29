@@ -16,10 +16,14 @@ if ($_SERVER["REQUEST_METHOD"] === "POST" && isset($_POST['id'])) {
         $contexte = implode("\n\n---\n\n", $extraits);
         $prompt = "Agis en tant qu'auditeur technique senior. Analyse ce texte sur '{$fiche['nom_produit']}' : \n\n$contexte\n\nFonde ton analyse en un court paragraphe (en français) pour pointer les limites, les manques ou les biais potentiels de cette génération.";
 
-        // (3) Optimisation Ollama
-        $data = ["model" => AI_MODEL, "prompt" => $prompt, "stream" => false,
+        // (3) Optimisation Ollama + routage explicite
+        $optionsIA = ["num_predict" => 350, "temperature" => 0.2, "num_ctx" => 2048];
+        $choixManuel = $_POST['modele'] ?? $_POST['model'] ?? null;
+        $routage = ia_router_modele($prompt, $optionsIA, is_string($choixManuel) ? $choixManuel : null);
+        $modele = $routage['modele'];
+        $data = ["model" => $modele, "prompt" => $prompt, "stream" => false,
                  "keep_alive" => "15m",
-                 "options" => ["num_predict" => 350, "temperature" => 0.2, "num_ctx" => 2048]];
+                 "options" => $optionsIA];
         
         $ch = curl_init(API_URL);
         curl_setopt($ch, CURLOPT_HTTPHEADER, ['Content-Type: application/json']);
@@ -33,7 +37,7 @@ if ($_SERVER["REQUEST_METHOD"] === "POST" && isset($_POST['id'])) {
         curl_close($ch);
 
         $result = json_decode($response, true);
-        echo json_encode(['status' => 'success', 'audit' => trim($result['response'] ?? 'Pas d\'audit disponible.')]);
+        echo json_encode(['status' => 'success', 'audit' => trim($result['response'] ?? 'Pas d\'audit disponible.'), 'modele' => $modele]);
         exit;
     }
 }

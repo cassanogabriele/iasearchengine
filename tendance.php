@@ -29,13 +29,17 @@ try {
     // Un prompt direct et court adapté au modèle
     $prompt = "Fais un court rapport d'analyse professionnel (en français, format Markdown) sur les tendances qui se dégagent de ces recherches récentes : [$listeSujets].";
 
-    // (3) Optimisation Ollama + (2) contexte tronqué
+    // (3) Optimisation Ollama + routage explicite + (2) contexte tronqué
+    $optionsIA = ["num_predict" => 350, "temperature" => 0.2, "num_ctx" => 2048];
+    $choixManuel = $_POST['modele'] ?? $_POST['model'] ?? null;
+    $routage = ia_router_modele($prompt, $optionsIA, is_string($choixManuel) ? $choixManuel : null);
+    $modele = $routage['modele'];
     $data = [
-        "model" => defined('AI_MODEL') ? AI_MODEL : 'llama3.2:1b', 
+        "model" => $modele, 
         "prompt" => $prompt, 
         "stream" => false,
         "keep_alive" => "15m",
-        "options" => ["num_predict" => 350, "temperature" => 0.2, "num_ctx" => 2048]
+        "options" => $optionsIA
     ];
     
     $ch = curl_init(API_URL);
@@ -61,7 +65,8 @@ try {
     if (!empty($analyseTexte)) {
         echo json_encode([
             'status' => 'success', 
-            'briefing' => $analyseTexte
+            'briefing' => $analyseTexte,
+            'modele' => $modele
         ]);
     } else {
         echo json_encode(['status' => 'error', 'message' => 'L\'IA n\'a rien renvoyé.']);
